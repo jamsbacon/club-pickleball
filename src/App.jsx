@@ -254,6 +254,29 @@ function generateDayBlocks(openTime, closeTime, blockMinutes) {
 }
 function blockKey(courtId, date, timeMin) { return `${courtId}|${date}|${timeMin}`; }
 
+// Academia (PickleUp) en el club (v2.123.0): las clases con sede UNIMET se dan en las canchas
+// de PickleHub -- cuando el feed trae `cancha`, ocupan sus bloques como cualquier reserva
+// (entran al occupiedKeys global: reservas, torneos y Open Plays/clases los respetan).
+// Si el feed no trae cancha (solo sede/hora), la clase se muestra en el calendario pero NO
+// bloquea: no se puede saber qué cancha usa. Las de otras sedes (ej. Club Táchira) nunca bloquean.
+function academyAtClub(e) { return String(e?.venue || "").toLowerCase().includes("unimet"); }
+function academyCourtId(e, courts) {
+  if (!academyAtClub(e) || e?.cancha == null || e.cancha === "") return null;
+  const want = String(e.cancha).toLowerCase().replace(/^cancha\s*/, "").trim();
+  const hit = courts.find((c) => String(c.name).toLowerCase().replace(/^cancha\s*/, "").trim() === want);
+  return hit ? hit.id : null;
+}
+// Todos los bloques del club que se solapan con el horario de la clase -- no solo el que
+// arranca a la misma hora (una clase puede caer a caballo entre dos bloques).
+function academyBlockKeys(e, courtId, club) {
+  if (!e?.date || !e.startTime || !e.endTime) return [];
+  const s = timeToMinutes(e.startTime), en = timeToMinutes(e.endTime);
+  const len = Number(club.blockMinutes) || 60;
+  return generateDayBlocks(club.openTime, club.closeTime, club.blockMinutes)
+    .filter((t) => t < en && t + len > s)
+    .map((t) => blockKey(courtId, e.date, t));
+}
+
 // Semanal, desde `startDate` hasta `until` inclusive (o solo `startDate` si no hay `until`) --
 // compartido entre addOpenPlay/addClass (arman la serie real al guardar) y OpenPlayForm/
 // ClaseForm (necesitan las mismas fechas para poder avisar de conflictos ANTES de guardar,
@@ -1575,7 +1598,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.122.0";
+const APP_VERSION = "2.123.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -3109,6 +3132,16 @@ export default function PickleballTournamentApp() {
   }, [currentUser?.role]);
   const [activeCatId, setActiveCatId] = useState(null);
   const [scheduleInfo, setScheduleInfo] = useState(null);
+  // Clases de la Academia (PickleUp, v2.113.0; movido al componente principal en v2.123.0 para
+  // que las clases UNIMET con cancha entren al occupiedKeys global). Solo lectura, vía
+  // /api/academy-calendar -- si el endpoint falla o no está configurado, queda [] y la app
+  // sigue funcionando igual (degradación graceful, no romper el calendario del club).
+  const [academy, setAcademy] = useState([]);
+  useEffect(() => {
+    let off = false;
+    fetch("/api/academy-calendar").then((r) => (r.ok ? r.json() : { classes: [] })).then((d) => { if (!off) setAcademy(Array.isArray(d.classes) ? d.classes : []); }).catch(() => {});
+    return () => { off = true; };
+  }, []);
   // App-wide player ranking directory: { "nombre en minúsculas": { name, ranking } }
   // Vive en la tabla `player_directory` -- historial de ranking sugerido, compartido por
   // todos los organizadores, no solo dentro de la sesión de un navegador.
@@ -3159,8 +3192,13 @@ export default function PickleballTournamentApp() {
     categories.forEach((cat) => cat.matches.forEach((m) => {
       if (m.day && m.courtId && m.locked && !isByeMatch(m)) set.add(blockKey(m.courtId, m.day, timeToMinutes(m.time)));
     }));
+    // Academia UNIMET con cancha asignada (v2.123.0): bloquea como cualquier reserva del club.
+    academy.forEach((e) => {
+      const cid = academyCourtId(e, courts);
+      if (cid) academyBlockKeys(e, cid, club).forEach((k) => set.add(k));
+    });
     return set;
-  }, [bookings, openPlays, classes, categories]);
+  }, [bookings, openPlays, classes, categories, academy, courts, club]);
 
   // Punto único por el que pasan setCategoryFormat/addTeam/removePersonFromCategory/
   // generateDraw/closeGroupsAndSeedBracket/submitScore -- persistir acá cubre los seis de una vez.
@@ -5132,7 +5170,7 @@ export default function PickleballTournamentApp() {
           {effectiveTab === "reservas" && (
             <ReservasTab club={club} courts={courts} occupiedKeys={occupiedKeys} bookings={bookings}
               createBooking={createBooking} cancelBooking={cancelBooking} currentUser={currentUser} currentPlan={currentPlan}
-              categories={categories} openPlays={openPlays} classes={classes} role={role} />
+              categories={categories} openPlays={openPlays} classes={classes} role={role} academy={academy} />
           )}
 
           {effectiveTab === "eventos" && (
@@ -13540,7 +13578,7 @@ function AssignMembershipModal({ user, membershipPlans, club, onConfirm, onCance
 // reservas de cancha de cada día (más marcas de Open Play, clases y torneos). Mes = cuadrícula con detalle
 // al tocar un día; Semana = una columna por día; Día = grilla bloque × cancha. Solo lectura -- las reservas
 // se crean/cancelan desde "Reservar cancha". Semana de lunes a domingo.
-function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, categories, courts, club }) {
+function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, categories, courts, club, academy = [] }) {
   const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   const todayIso = localIso(new Date());
   const [selected, setSelected] = useState(todayIso);
@@ -13557,13 +13595,8 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
     else setSelected(addDays(selected, view === "semana" ? delta * 7 : delta));
   };
 
-  // Clases de la Academia (app PickleUp), solo lectura, vía /api/academy-calendar (v2.113.0).
-  const [academy, setAcademy] = useState([]);
-  useEffect(() => {
-    let off = false;
-    fetch("/api/academy-calendar").then((r) => (r.ok ? r.json() : { classes: [] })).then((d) => { if (!off) setAcademy(Array.isArray(d.classes) ? d.classes : []); }).catch(() => {});
-    return () => { off = true; };
-  }, []);
+  // Clases de la Academia (app PickleUp): las trae el componente principal (v2.123.0) porque
+  // también alimentan el occupiedKeys global -- acá solo se dibujan.
 
   const byDay = useMemo(() => {
     const map = {};
@@ -13639,6 +13672,12 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
     categories.forEach((cat) => (cat.matches || []).forEach((mm) => {
       if (mm.courtId === courtId && mm.day === selected && !isByeMatch(mm)) { const st = timeToMinutes(mm.time); out.push({ key: mm.id || `${cat.id}${st}`, start: st, end: st + blockLen, text: `Torneo · ${cat.name}`, bg: "#FBE6DE", fg: "#8A2F14" }); }
     }));
+    // Academia UNIMET con cancha (v2.123.0): se dibuja en su columna de cancha, a su hora real.
+    academy.forEach((e) => {
+      if (e.date === selected && academyCourtId(e, courts) === courtId && e.startTime && e.endTime) {
+        out.push({ key: `ac-${e.id}`, start: timeToMinutes(e.startTime), end: timeToMinutes(e.endTime), text: `Academia · ${e.title}${e.level ? ` (${e.level})` : ""}`, bg: "#EEE8F6", fg: ACADEMY_COLOR });
+      }
+    });
     // Carriles: eventos que se solapan en la misma cancha se reparten el ancho.
     out.sort((x, y) => x.start - y.start || x.end - y.end);
     const lanesEnd = [];
@@ -13735,10 +13774,10 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
         <div className="max-w-xs mb-3">
           <input type="date" style={{ ...inputStyle, textAlign: "center", fontWeight: 700 }} value={selected} onChange={(e) => e.target.value && setSelected(e.target.value)} />
         </div>
-        {infoOf(selected).academy.length > 0 && (
+        {infoOf(selected).academy.some((e) => !academyCourtId(e, courts)) && (
           <div className="mb-3 space-y-1.5">
-            <p className="text-[11px] font-bold uppercase tracking-wide" style={{ color: ACADEMY_COLOR }}>Academia (otras sedes)</p>
-            {infoOf(selected).academy.map((e) => <AcademyChip key={e.id} e={e} />)}
+            <p className="text-[11px] font-bold uppercase tracking-wide" style={{ color: ACADEMY_COLOR }}>Academia (otras sedes / sin cancha asignada)</p>
+            {infoOf(selected).academy.filter((e) => !academyCourtId(e, courts)).map((e) => <AcademyChip key={e.id} e={e} />)}
           </div>
         )}
         <div className="overflow-x-auto">
@@ -13777,15 +13816,18 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
 }
 
 const ACADEMY_COLOR = "#7B5EA7";
-// Clase de la Academia (PickleUp): solo lectura, no ocupa canchas de PickleHub (es en otra sede).
+// Clase de la Academia (PickleUp): solo lectura. Con sede UNIMET + cancha (v2.123.0) se da en
+// PickleHub: se dibuja en la grilla por cancha y bloquea reservas (occupiedKeys). Sin cancha
+// asignada, o en otra sede, queda como chip informativo y no bloquea nada.
 function AcademyChip({ e, small }) {
   const t = `${formatTimeAmPm(e.startTime)} – ${formatTimeAmPm(e.endTime)}`;
+  const where = `${e.venue ? ` · ${e.venue}` : ""}${e.cancha ? ` · Cancha ${e.cancha}` : ""}`;
   return small
-    ? <div className="text-[11px] rounded-md px-1.5 py-1" style={{ background: "#EEE8F6" }}>Academia · {e.title}<br /><span className="text-gray-500">{t}{e.venue ? ` · ${e.venue}` : ""}</span></div>
-    : <div className="text-sm rounded-lg px-3 py-2" style={{ background: "#EEE8F6" }}><b>Academia</b> · {e.title} <span className="text-gray-500">{t}{e.venue ? ` · ${e.venue}` : ""}</span></div>;
+    ? <div className="text-[11px] rounded-md px-1.5 py-1" style={{ background: "#EEE8F6" }}>Academia · {e.title}<br /><span className="text-gray-500">{t}{where}</span></div>
+    : <div className="text-sm rounded-lg px-3 py-2" style={{ background: "#EEE8F6" }}><b>Academia</b> · {e.title} <span className="text-gray-500">{t}{where}</span></div>;
 }
 
-function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, cancelBooking, currentUser, currentPlan, categories, openPlays, classes, role }) {
+function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, cancelBooking, currentUser, currentPlan, categories, openPlays, classes, role, academy = [] }) {
   const [allCourts, setAllCourts] = useState(false); // checkout de VARIAS canchas a la vez (v2.106.0; desde v2.109.0 son las que se marcan con casilla)
   const [picked, setPicked] = useState([]); // ids de canchas marcadas para reservar juntas (v2.109.0)
   const [adminView, setAdminView] = useState("reservar"); // solo admin: reservar | mes | semana | dia
@@ -13835,6 +13877,8 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
     if (op) return { kind: "Open Play", label: op.name };
     const cls = classes.find((e) => e.occupiedBlocks.some((b) => b.courtId === cid && b.date === date && b.timeMin === timeMin));
     if (cls) return { kind: "Clase", label: cls.academyName };
+    const ac = academy.find((e) => e.date === date && academyCourtId(e, courts) === cid && academyBlockKeys(e, cid, club).includes(blockKey(cid, date, timeMin)));
+    if (ac) return { kind: "Academia", label: `${ac.title}${ac.level ? ` · ${ac.level}` : ""}` };
     const booking = bookings.find((b) => b.status !== "cancelada" && b.courtId === cid && b.date === date && b.timeMin === timeMin);
     if (booking) return { kind: "Reserva", label: booking.userName };
     return { kind: "Ocupado", label: "" };
@@ -13935,7 +13979,7 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
         </div>
       )}
       {role === "admin" && adminView !== "reservar" && (
-        <AdminBookingsCalendar view={adminView} setView={setAdminView} bookings={bookings} openPlays={openPlays} classes={classes} categories={categories} courts={courts} club={club} />
+        <AdminBookingsCalendar view={adminView} setView={setAdminView} bookings={bookings} openPlays={openPlays} classes={classes} categories={categories} courts={courts} club={club} academy={academy} />
       )}
       {showBooking && (<>
       <Card>
