@@ -1619,7 +1619,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.124.0";
+const APP_VERSION = "2.125.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -13646,7 +13646,7 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
   const byDay = useMemo(() => {
     const map = {};
     const day = (d) => (map[d] = map[d] || { bookings: [], plays: [], classes: [], academy: [], tournaments: new Map(), tourIds: new Set() });
-    bookings.filter((b) => b.status !== "cancelada" && b.date).forEach((b) => day(b.date).bookings.push(b));
+    bookings.filter((b) => b.status !== "cancelada" && b.date && b.date >= todayIso).forEach((b) => day(b.date).bookings.push(b));
     openPlays.filter((e) => e.date).forEach((e) => day(e.date).plays.push(e));
     classes.filter((e) => e.date).forEach((e) => day(e.date).classes.push(e));
     academy.filter((e) => e.date).forEach((e) => day(e.date).academy.push(e));
@@ -13897,6 +13897,9 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
   const [allCourts, setAllCourts] = useState(false); // checkout de VARIAS canchas a la vez (v2.106.0; desde v2.109.0 son las que se marcan con casilla)
   const [picked, setPicked] = useState([]); // ids de canchas marcadas para reservar juntas (v2.109.0)
   const [adminView, setAdminView] = useState("reservar"); // solo admin: reservar | mes | semana | dia
+  // v2.125.0: las reservas pasadas no se muestran por defecto en ninguna parte de esta
+  // pantalla -- solo tras "Ver historial de reservas" en la lista de abajo.
+  const [showHistory, setShowHistory] = useState(false);
   const showBooking = role !== "admin" || adminView === "reservar";
   const todayIso = new Date().toISOString().slice(0, 10);
   const [date, setDate] = useState(todayIso);
@@ -14036,6 +14039,8 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
 
   const activeBookings = bookings.filter((b) => b.status !== "cancelada").sort((a, b) => a.date.localeCompare(b.date) || a.timeMin - b.timeMin);
   const visibleBookings = role === "admin" ? activeBookings : activeBookings.filter((b) => b.userName === currentUser.name);
+  const pastBookings = visibleBookings.filter((b) => b.date < todayIso);
+  const shownBookings = showHistory ? visibleBookings : visibleBookings.filter((b) => b.date >= todayIso);
 
   if (courts.length === 0) {
     return <Card className="mt-2"><p className="text-sm text-gray-400">Configura al menos una cancha en la sección Club.</p></Card>;
@@ -14241,8 +14246,13 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
 
       <Card>
         <SectionTitle>{role === "admin" ? "Todas las reservas" : "Mis reservas"}</SectionTitle>
+        {pastBookings.length > 0 && (
+          <button onClick={() => setShowHistory((v) => !v)} className="text-xs font-bold underline mb-2" style={{ color: COLORS.court }}>
+            {showHistory ? "Ocultar historial de reservas" : `Ver historial de reservas (${pastBookings.length})`}
+          </button>
+        )}
         <div className="space-y-1.5">
-          {visibleBookings.map((b) => {
+          {shownBookings.map((b) => {
             const c = courts.find((cc) => cc.id === b.courtId);
             return (
               <div key={b.id} className="flex items-center justify-between px-3 py-2 rounded-lg text-sm" style={{ background: "#EEF1F7" }}>
@@ -14259,7 +14269,7 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
               </div>
             );
           })}
-          {visibleBookings.length === 0 && <p className="text-xs text-gray-400 italic">Aún no hay reservas.</p>}
+          {shownBookings.length === 0 && <p className="text-xs text-gray-400 italic">{pastBookings.length > 0 ? "No hay reservas próximas — el historial está en el enlace de arriba." : "Aún no hay reservas."}</p>}
         </div>
       </Card>
     </div>

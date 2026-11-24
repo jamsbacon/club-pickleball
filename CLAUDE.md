@@ -110,6 +110,10 @@ follows the same rule: it must clone/schedule only the active tournament's slice
 mix other tournaments' matches into this one's calendar, and overwriting `categories` with just
 the scheduled slice would silently delete every other tournament's categories from state.
 
+### Reservas: history hidden by default (v2.125.0)
+
+The reservations screen (list + Mes/Semana/Día calendar) shows only today-onward bookings by default. Past bookings appear ONLY behind the "Ver historial de reservas (N)" text link in the "Todas las reservas"/"Mis reservas" list (`showHistory` state in `ReservasTab`); `AdminBookingsCalendar.byDay` filters `b.date >= todayIso` unconditionally. Club request: the calendar was drowning in historical rows.
+
 ### Tournament dates reserve courts from publication (v2.124.0)
 
 Reported bug: a created/published tournament with dates but no generated calendar was invisible in the reservations calendar and blocked nothing — clients could book its courts. Now:
