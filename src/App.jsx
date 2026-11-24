@@ -277,6 +277,27 @@ function academyBlockKeys(e, courtId, club) {
     .map((t) => blockKey(courtId, e.date, t));
 }
 
+// Fechas jugables de un torneo (rango + playDays) sin depender de categorías/partidos (v2.124.0).
+function tournamentDates(t) {
+  if (!t?.startDate || !t?.endDate) return [];
+  return filterDatesByPlayDays(dateRange(t.startDate, t.endDate), t.playDays);
+}
+// Ventana diaria que reclama un torneo PUBLICADO en sus canchas (v2.124.0): todos los bloques
+// del club que se solapan con dailyStart–dailyEnd, en cada fecha jugable del rango. Es la misma
+// "reclamación" que ya mostraba el panel de conflictos de Generalidades, ahora bloqueada de
+// verdad en occupiedKeys. Los borradores NO bloquean (aún pueden no jugarse): se ven en el
+// calendario admin marcados "(borrador)". courtIds vacío = todas las canchas del club.
+function tournamentWindowKeys(t, courts, club) {
+  if (t?.status !== "published") return [];
+  const ids = t.courtIds?.length ? t.courtIds : courts.map((c) => c.id);
+  const s = timeToMinutes(t.dailyStart || "08:00"), en = timeToMinutes(t.dailyEnd || "20:00");
+  const len = Number(club.blockMinutes) || 60;
+  const blocks = generateDayBlocks(club.openTime, club.closeTime, club.blockMinutes).filter((b) => b < en && b + len > s);
+  const keys = [];
+  tournamentDates(t).forEach((d) => ids.forEach((cid) => blocks.forEach((b) => keys.push(blockKey(cid, d, b)))));
+  return keys;
+}
+
 // Semanal, desde `startDate` hasta `until` inclusive (o solo `startDate` si no hay `until`) --
 // compartido entre addOpenPlay/addClass (arman la serie real al guardar) y OpenPlayForm/
 // ClaseForm (necesitan las mismas fechas para poder avisar de conflictos ANTES de guardar,
@@ -1598,7 +1619,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.123.0";
+const APP_VERSION = "2.124.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -3184,7 +3205,7 @@ export default function PickleballTournamentApp() {
   // partido ya agendado pero sin fijar contaba como ocupado acá, así que Planificar nunca
   // conseguía volver a ubicarlo (todas sus franjas se veían "tomadas" por él mismo) -- quedaba
   // en "0 planificados" aunque hubiera de sobra espacio libre real.
-  const occupiedKeys = useMemo(() => {
+  const baseOccupiedKeys = useMemo(() => {
     const set = new Set();
     bookings.forEach((b) => { if (b.status !== "cancelada") set.add(blockKey(b.courtId, b.date, b.timeMin)); });
     openPlays.forEach((e) => e.occupiedBlocks.forEach((b) => set.add(blockKey(b.courtId, b.date, b.timeMin))));
@@ -3199,6 +3220,30 @@ export default function PickleballTournamentApp() {
     });
     return set;
   }, [bookings, openPlays, classes, categories, academy, courts, club]);
+
+  // v2.124.0: ventanas de torneos publicados, por torneo. Van aparte del set base porque el
+  // motor de cada torneo necesita ver TODO menos su PROPIA ventana -- restarla key por key del
+  // set unido borraría también reservas reales u otros torneos que caen en esas mismas keys.
+  const tournamentWindowSets = useMemo(() => {
+    const map = {};
+    tournaments.forEach((t) => { const ks = tournamentWindowKeys(t, courts, club); if (ks.length) map[t.id] = ks; });
+    return map;
+  }, [tournaments, courts, club]);
+
+  const occupiedKeys = useMemo(() => {
+    const set = new Set(baseOccupiedKeys);
+    Object.values(tournamentWindowSets).forEach((ks) => ks.forEach((k) => set.add(k)));
+    return set;
+  }, [baseOccupiedKeys, tournamentWindowSets]);
+
+  // Para el motor/tablero del torneo abierto: base + ventanas de los DEMÁS torneos (dos torneos
+  // no pueden compartir cancha/hora), sin la propia -- si no, todos sus slots caerían "ocupados"
+  // por sí mismos y no agendaría nada. Reservas/eventos reales dentro de la ventana SÍ cuentan.
+  const schedulerOccupiedKeys = useMemo(() => {
+    const set = new Set(baseOccupiedKeys);
+    Object.entries(tournamentWindowSets).forEach(([id, ks]) => { if (id !== tournament?.id) ks.forEach((k) => set.add(k)); });
+    return set;
+  }, [baseOccupiedKeys, tournamentWindowSets, tournament]);
 
   // Punto único por el que pasan setCategoryFormat/addTeam/removePersonFromCategory/
   // generateDraw/closeGroupsAndSeedBracket/submitScore -- persistir acá cubre los seis de una vez.
@@ -4939,7 +4984,7 @@ export default function PickleballTournamentApp() {
       });
     }
     const scheduleDates = datesOverride?.length ? datesOverride : dates;
-    const info = buildSchedule(clone, scheduleCourts, scheduleDates, tournament.dailyStart, tournament.dailyEnd, matchDuration, breakM, occupiedKeys, plan);
+    const info = buildSchedule(clone, scheduleCourts, scheduleDates, tournament.dailyStart, tournament.dailyEnd, matchDuration, breakM, schedulerOccupiedKeys, plan);
     setCategories((prev) => prev.map((c) => clone.find((cc) => cc.id === c.id) || c));
     setScheduleInfo(info);
     setTab("torneos");
@@ -5170,7 +5215,7 @@ export default function PickleballTournamentApp() {
           {effectiveTab === "reservas" && (
             <ReservasTab club={club} courts={courts} occupiedKeys={occupiedKeys} bookings={bookings}
               createBooking={createBooking} cancelBooking={cancelBooking} currentUser={currentUser} currentPlan={currentPlan}
-              categories={categories} openPlays={openPlays} classes={classes} role={role} academy={academy} />
+              categories={categories} openPlays={openPlays} classes={classes} role={role} academy={academy} tournaments={tournaments} />
           )}
 
           {effectiveTab === "eventos" && (
@@ -5207,7 +5252,7 @@ export default function PickleballTournamentApp() {
                 matchDuration={matchDuration} breakM={breakM}
                 runScheduler={runScheduler} scheduleInfo={scheduleInfo} reflowSchedule={reflowSchedule}
                 setMatchDuration={setMatchDuration} setBreakM={setBreakM}
-                occupiedKeys={occupiedKeys} moveMatch={moveMatch} unlockMatch={unlockMatch} clearDaySchedule={clearDaySchedule} reorderColumn={reorderColumn}
+                occupiedKeys={schedulerOccupiedKeys} moveMatch={moveMatch} unlockMatch={unlockMatch} clearDaySchedule={clearDaySchedule} reorderColumn={reorderColumn}
                 markMatchOnCourt={markMatchOnCourt} updateMatchCallFlags={updateMatchCallFlags} updateMatchCallFlagsBatch={updateMatchCallFlagsBatch} renumberDay={renumberDay}
                 submitScore={submitScore} clearScore={clearScore}
                 pendingCategoryCount={pendingCategoryCount} flushPendingCategoryWrites={flushPendingCategoryWrites}
@@ -13578,7 +13623,7 @@ function AssignMembershipModal({ user, membershipPlans, club, onConfirm, onCance
 // reservas de cancha de cada día (más marcas de Open Play, clases y torneos). Mes = cuadrícula con detalle
 // al tocar un día; Semana = una columna por día; Día = grilla bloque × cancha. Solo lectura -- las reservas
 // se crean/cancelan desde "Reservar cancha". Semana de lunes a domingo.
-function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, categories, courts, club, academy = [] }) {
+function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, categories, courts, club, academy = [], tournaments = [] }) {
   const localIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   const todayIso = localIso(new Date());
   const [selected, setSelected] = useState(todayIso);
@@ -13605,12 +13650,22 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
     openPlays.filter((e) => e.date).forEach((e) => day(e.date).plays.push(e));
     classes.filter((e) => e.date).forEach((e) => day(e.date).classes.push(e));
     academy.filter((e) => e.date).forEach((e) => day(e.date).academy.push(e));
+    // v2.124.0: el torneo se marca en TODAS sus fechas jugables desde que tiene fechas (aunque
+    // no tenga calendario generado) -- antes solo aparecía si ya había partidos agendados, y un
+    // torneo recién creado/publicado era invisible acá. Borradores marcados "(borrador)" (solo admin).
+    tournaments.forEach((t) => tournamentDates(t).forEach((d) => {
+      day(d).tournaments.set(t.id, t.status === "published" ? t.name : `${t.name} (borrador)`);
+      day(d).tourIds.add(t.id);
+    }));
     categories.forEach((c) => (c.matches || []).forEach((mm) => {
-      if (mm.day && !isByeMatch(mm)) { day(mm.day).tournaments.set(c.id, c.name); day(mm.day).tourIds.add(c.tournamentId || c.id); }
+      if (mm.day && !isByeMatch(mm) && !day(mm.day).tournaments.has(c.tournamentId)) {
+        day(mm.day).tournaments.set(c.tournamentId || c.id, tournaments.find((t) => t.id === c.tournamentId)?.name || c.name);
+        day(mm.day).tourIds.add(c.tournamentId || c.id);
+      }
     }));
     Object.values(map).forEach((d) => d.bookings.sort((a, b) => a.timeMin - b.timeMin));
     return map;
-  }, [bookings, openPlays, classes, academy, categories]);
+  }, [bookings, openPlays, classes, academy, categories, tournaments]);
   const empty = { bookings: [], plays: [], classes: [], academy: [], tournaments: new Map(), tourIds: new Set() };
   const infoOf = (iso) => byDay[iso] || empty;
   const countIn = (isos) => isos.reduce((s, k) => s + infoOf(k).bookings.length, 0);
@@ -13677,6 +13732,17 @@ function AdminBookingsCalendar({ view, setView, bookings, openPlays, classes, ca
       if (e.date === selected && academyCourtId(e, courts) === courtId && e.startTime && e.endTime) {
         out.push({ key: `ac-${e.id}`, start: timeToMinutes(e.startTime), end: timeToMinutes(e.endTime), text: `Academia · ${e.title}${e.level ? ` (${e.level})` : ""}`, bg: "#EEE8F6", fg: ACADEMY_COLOR });
       }
+    });
+    // v2.124.0: torneo sin partidos agendados ese día -> banda de su ventana diaria completa en
+    // sus canchas (con partidos, esos ya dibujan el día y la banda sobraría). Con "(borrador)"
+    // si aún no se publica -- visible solo en este calendario admin, y sin bloquear reservas.
+    tournaments.forEach((t) => {
+      if (!tournamentDates(t).includes(selected)) return;
+      const ids = t.courtIds?.length ? t.courtIds : courts.map((c) => c.id);
+      if (!ids.includes(courtId)) return;
+      const hasMatches = categories.some((c) => c.tournamentId === t.id && (c.matches || []).some((mm) => mm.day === selected && !isByeMatch(mm)));
+      if (hasMatches) return;
+      out.push({ key: `tw-${t.id}`, start: timeToMinutes(t.dailyStart || "08:00"), end: timeToMinutes(t.dailyEnd || "20:00"), text: `Torneo · ${t.name}${t.status === "published" ? "" : " (borrador)"}`, bg: "#FBE6DE", fg: "#8A2F14" });
     });
     // Carriles: eventos que se solapan en la misma cancha se reparten el ancho.
     out.sort((x, y) => x.start - y.start || x.end - y.end);
@@ -13827,7 +13893,7 @@ function AcademyChip({ e, small }) {
     : <div className="text-sm rounded-lg px-3 py-2" style={{ background: "#EEE8F6" }}><b>Academia</b> · {e.title} <span className="text-gray-500">{t}{where}</span></div>;
 }
 
-function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, cancelBooking, currentUser, currentPlan, categories, openPlays, classes, role, academy = [] }) {
+function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, cancelBooking, currentUser, currentPlan, categories, openPlays, classes, role, academy = [], tournaments = [] }) {
   const [allCourts, setAllCourts] = useState(false); // checkout de VARIAS canchas a la vez (v2.106.0; desde v2.109.0 son las que se marcan con casilla)
   const [picked, setPicked] = useState([]); // ids de canchas marcadas para reservar juntas (v2.109.0)
   const [adminView, setAdminView] = useState("reservar"); // solo admin: reservar | mes | semana | dia
@@ -13881,6 +13947,12 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
     if (ac) return { kind: "Academia", label: `${ac.title}${ac.level ? ` · ${ac.level}` : ""}` };
     const booking = bookings.find((b) => b.status !== "cancelada" && b.courtId === cid && b.date === date && b.timeMin === timeMin);
     if (booking) return { kind: "Reserva", label: booking.userName };
+    // Ventana de un torneo publicado (v2.124.0) -- después de las reservas reales: si alguien
+    // ya tenía una reserva dentro de la ventana, se sigue viendo SU nombre (el admin decide).
+    const tw = tournaments.find((t) => t.status === "published" && (t.courtIds?.length ? t.courtIds.includes(cid) : true)
+      && tournamentDates(t).includes(date) && timeMin < timeToMinutes(t.dailyEnd || "20:00")
+      && timeMin + (Number(club.blockMinutes) || 60) > timeToMinutes(t.dailyStart || "08:00"));
+    if (tw) return { kind: "Torneo", label: tw.name };
     return { kind: "Ocupado", label: "" };
   };
 
@@ -13900,7 +13972,8 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
   // reserva gratis libera el cupo solo.
   const OFF_PEAK_START = timeToMinutes("08:00"), OFF_PEAK_END = timeToMinutes("17:00");
   const isOffPeakBlock = (timeMin) => timeMin >= OFF_PEAK_START && timeMin < OFF_PEAK_END;
-  const isTournamentDay = (d) => categories.some((c) => c.matches.some((m) => m.day === d && !isByeMatch(m)));
+  const isTournamentDay = (d) => categories.some((c) => c.matches.some((m) => m.day === d && !isByeMatch(m)))
+    || tournaments.some((t) => t.status === "published" && tournamentDates(t).includes(d));
   const freeBlocksPerMonth = currentPlan?.freeBlocksPerMonth ?? 0;
   const monthKey = date.slice(0, 7);
   const freeBlocksUsedThisMonth = bookings.filter((b) => b.userId === currentUser.id && b.freeBlock && b.status !== "cancelada" && b.date.slice(0, 7) === monthKey).length;
@@ -13979,7 +14052,7 @@ function ReservasTab({ club, courts, occupiedKeys, bookings, createBooking, canc
         </div>
       )}
       {role === "admin" && adminView !== "reservar" && (
-        <AdminBookingsCalendar view={adminView} setView={setAdminView} bookings={bookings} openPlays={openPlays} classes={classes} categories={categories} courts={courts} club={club} academy={academy} />
+        <AdminBookingsCalendar view={adminView} setView={setAdminView} bookings={bookings} openPlays={openPlays} classes={classes} categories={categories} courts={courts} club={club} academy={academy} tournaments={tournaments} />
       )}
       {showBooking && (<>
       <Card>
