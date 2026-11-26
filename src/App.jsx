@@ -1619,7 +1619,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.125.0";
+const APP_VERSION = "2.126.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -3420,6 +3420,17 @@ export default function PickleballTournamentApp() {
     const current = freshRow ? mapCategoryRow(freshRow) : categories.find((c) => c.id === id);
     if (!current) return { error: "Esta categoría ya no existe." };
     const updated = updater({ ...current });
+    // v2.126.0 -- un updater que no encontró su objetivo (p.ej. el partido cuyo marcador estaba
+    // cargando el admin ya no existe en la fila fresca: el calendario se regeneró con otros ids,
+    // o el estado local quedó desfasado del cache) NO debe persistir nada. Antes `return c`
+    // guardaba la fila SIN el marcador y el PATCH "funcionaba": pérdida silenciosa del resultado
+    // (LDO II 2da jornada: 21 partidos, rev subiendo en cada intento, 0 marcadores guardados).
+    // Se marca con __noop desde el updater, se avisa y se refresca la fila real desde la base.
+    if (!updated || updated.__noop) {
+      const { data } = await supabase.from("categories").select("*").eq("id", id).single();
+      if (data) setCategories((prev) => prev.map((c) => (c.id === id ? mapCategoryRow(data) : c)));
+      return { error: (updated && updated.__noopMsg) || "El calendario cambió mientras guardabas. Refresca la pantalla e intenta de nuevo." };
+    }
     setCategories((prev) => prev.map((c) => (c.id === id ? updated : c)));
     // v2.86.1 -- si la relectura falló o venció por tiempo (arriba), antes esto quedaba en `null`
     // y el guardado salía SIN condición de `rev`: la fila completa vieja (teams incluidos) pisaba
@@ -3436,7 +3447,13 @@ export default function PickleballTournamentApp() {
       teams: updated.teams, waitlist: updated.waitlist, groups: updated.groups, matches: updated.matches,
     }, false, expectedRev);
     if (result?.conflict && attempt < 5) return updateCategory(id, updater, attempt + 1);
-    if (result?.conflict) return { error: "Dos personas guardaron esto al mismo tiempo -- intenta de nuevo." };
+    if (result?.conflict) {
+      // v2.126.0 -- al agotar los reintentos, refrescar la fila real desde la base para que la
+      // UI deje de mostrar el cambio optimista que NO se guardó (el marcador fantasma).
+      const { data } = await supabase.from("categories").select("*").eq("id", id).single();
+      if (data) setCategories((prev) => prev.map((c) => (c.id === id ? mapCategoryRow(data) : c)));
+      return { error: "Dos personas guardaron esto al mismo tiempo -- la pantalla se refrescó con lo guardado, intenta de nuevo." };
+    }
     if (!result?.error && expectedRev != null) {
       setCategories((prev) => prev.map((c) => (c.id === id ? { ...c, rev: expectedRev + 1 } : c)));
     }
@@ -4303,13 +4320,16 @@ export default function PickleballTournamentApp() {
     });
   };
 
-  const submitScore = (catId, matchId, sets) => {
-    if (currentUser?.role !== "admin") return;
+  const submitScore = async (catId, matchId, sets) => {
+    if (currentUser?.role !== "admin") return { error: "Solo el admin puede cargar resultados." };
     const plan = freezePlanFor(catId, matchId);
     if (plan) plan.others.forEach((cid) => updateCategory(cid, (c) => { applyDayNumbers(c, plan.numbers); return c; }));
-    updateCategory(catId, (c) => {
+    // v2.126.0 -- async y devolviendo el resultado: si el guardado falla (conflicto, partido
+    // regenerado, sin señal), el que llama (MatchRow) muestra el error en vez de dejar el
+    // marcador pintado como si hubiera quedado guardado.
+    const result = await updateCategory(catId, (c) => {
       const m = c.matches.find((mm) => mm.id === matchId);
-      if (!m) return c;
+      if (!m) { c.__noop = true; c.__noopMsg = "El calendario cambió mientras cargabas el resultado (se regeneró o se actualizó desde otro dispositivo). Refresca la pantalla y vuelve a intentarlo."; return c; }
       if (plan) applyDayNumbers(c, plan.numbers);
       m.sets = sets;
       m.skipped = false; m.callCourtId = null;
@@ -4322,13 +4342,14 @@ export default function PickleballTournamentApp() {
       propagateWinner(c.matches, m.id);
       return c;
     });
+    return result || {};
   };
 
   // v2.118.0 -- "Borrar resultado": para un marcador cargado en el partido equivocado. Deja el partido
   // pendiente otra vez (sin sets, sin ganador, sin "En cancha"/llamado) en su misma cancha y hora. Solo
   // fase de grupos y mientras el grupo no haya pasado al cuadro: en un cuadro ya sembrado el ganador ya
   // avanzó a la siguiente ronda y no se puede deshacer limpio desde aquí.
-  const clearScore = (catId, matchId) => {
+  const clearScore = async (catId, matchId) => {
     if (currentUser?.role !== "admin") return;
     const cat = categories.find((c) => c.id === catId);
     const cm = cat?.matches.find((mm) => mm.id === matchId);
@@ -4339,13 +4360,15 @@ export default function PickleballTournamentApp() {
       window.alert("Este resultado ya no se puede borrar: el grupo ya pasó al cuadro de eliminación. Usa \"Editar\" para corregir el marcador.");
       return;
     }
-    updateCategory(catId, (c) => {
+    const result = await updateCategory(catId, (c) => {
       const mm = c.matches.find((x) => x.id === matchId);
       if (!mm) return c;
       mm.sets = []; mm.winnerId = null;
       mm.checkedIn = false; mm.skipped = false; mm.skippedAt = null; mm.callCourtId = null; mm.calledAt = null;
       return c;
     });
+    // v2.126.0 -- devuelve el resultado como submitScore para que la UI pueda avisar si falló.
+    return result || {};
   };
 
   // ---- Reservas ----
@@ -13327,17 +13350,20 @@ function MatchRow({ m, cat, catName, catColor, courtById, teamName, onSubmit, on
   const bestOf = fmt.bestOf;
   const setsNeeded = Math.ceil(bestOf / 2);
   const [sets, setSets] = useState(m.sets.length ? m.sets : Array.from({ length: bestOf }, () => ({ a: "", b: "" })));
+  const [err, setErr] = useState(null); // v2.126.0 -- el guardado nunca falla en silencio
 
   const labelA = m.teamALabel || teamName(m.teamAId) || "Por definir";
   const labelB = m.teamBLabel || teamName(m.teamBId) || "Por definir";
   const playable = m.teamAId && m.teamBId;
   const cc = catColor || CATEGORY_PALETTE[0];
 
-  const save = () => {
+  const save = async () => {
     if (!isAdmin) return;
     const cleaned = sets.filter((s) => s.a !== "" && s.b !== "");
-    if (cleaned.length === 0) return;
-    onSubmit(cleaned);
+    if (cleaned.length === 0) { setErr("Escribe el marcador antes de guardar."); return; }
+    const res = await onSubmit(cleaned);
+    if (res && res.error) { setErr(res.error); return; }
+    setErr(null);
     setOpen(false);
   };
 
@@ -13409,12 +13435,15 @@ function MatchRow({ m, cat, catName, catColor, courtById, teamName, onSubmit, on
             </div>
           ))}
           <p className="text-xs text-gray-400">Se necesitan {setsNeeded} sets ganados para cerrar el partido (mejor de {bestOf}) -- a {fmt.pointsTarget} puntos, {SCORING_TYPE_LABELS[fmt.scoringType]}.</p>
+          {err && <p className="text-xs font-bold" style={{ color: COLORS.clay }}>{err}</p>}
           <div className="flex items-center gap-2 flex-wrap">
             <button onClick={save} style={{ background: COLORS.court, color: "#fff" }} className="px-4 py-1.5 rounded-lg text-xs font-bold">Guardar resultado</button>
             {m.winnerId && onClear && (
-              <button onClick={() => {
+              <button onClick={async () => {
                 if (!window.confirm("¿Borrar este resultado? El partido vuelve a quedar pendiente (disponible para jugarse) en su misma cancha y hora.")) return;
-                onClear();
+                const res = await onClear();
+                if (res && res.error) { setErr(res.error); return; }
+                setErr(null);
                 setSets(Array.from({ length: bestOf }, () => ({ a: "", b: "" })));
                 setOpen(false);
               }} style={{ background: "#fff", color: "#B23A1B", border: "1.5px solid #B23A1B" }} className="px-4 py-1.5 rounded-lg text-xs font-bold">Borrar resultado</button>
