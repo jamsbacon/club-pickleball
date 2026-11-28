@@ -1619,7 +1619,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.126.0";
+const APP_VERSION = "2.127.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -12351,6 +12351,29 @@ function computeNextCalls(categories, courts, day, heldCourtIds = new Set()) {
     });
   });
 
+  // v2.127.0 -- cuando NO hay "sigue" pero la cancha SÍ tiene cola pendiente, es porque todos
+  // sus próximos chocan con jugadores que siguen en cancha (round-robin: todos juegan contra
+  // todos). Reportar cuál es el próximo y A QUIÉN esperan, en vez del engañoso "Sin partidos
+  // pendientes" (con 36 partidos por jugar sonaba a que no quedaba nada). Mismo orden de
+  // candidatos que la búsqueda real del "sigue", para que sea exactamente ese partido.
+  const nextBlockedByCourt = {};
+  [true, false].forEach((onlyCalled) => {
+    courts.forEach((court) => {
+      if (nextByCourt[court.id] || nextBlockedByCourt[court.id]) return;
+      const cur = currentByCourt[court.id] || null;
+      const busyHere = new Set(busy);
+      if (cur) namesOf(cur).forEach((p) => busyHere.delete(p));
+      const own = queueByCourt[court.id].filter((m) => m !== cur);
+      const candidates = onlyCalled || heldCourtIds.has(court.id) ? own.filter((m) => isCalledMatch(m, validCourtIds)) : [...own, ...pool];
+      const clash = candidates.find((m) => !nextClaimed.has(m.id) && clashes(m, busyHere)) || null;
+      if (!clash) return;
+      const mine = new Set(namesOf(clash));
+      const who = [];
+      courts.forEach((c2) => { const o = currentByCourt[c2.id]; if (o && o !== cur) playerLabelsOf(o).forEach((p) => { if (mine.has(p.key)) who.push(`${p.name} (${c2.name})`); }); });
+      nextBlockedByCourt[court.id] = { match: clash, who };
+    });
+  });
+
   return courts.map((court) => {
     const cur = currentByCourt[court.id] || null;
     const current = cur && isCalledMatch(cur, validCourtIds) ? { ...cur, courtId: court.id } : cur;
@@ -12366,7 +12389,7 @@ function computeNextCalls(categories, courts, day, heldCourtIds = new Set()) {
       courts.forEach((c2) => { const o = currentByCourt[c2.id]; if (o) playerLabelsOf(o).forEach((p) => { if (mine.has(p.key)) who.push(`${p.name} (${c2.name})`); }); });
       blocked = { match: m, who };
     }
-    return { court, current, next, borrowed: !!(next && next.courtId !== court.id) && !called, called, blocked };
+    return { court, current, next, nextBlocked: nextByCourt[court.id] ? null : (nextBlockedByCourt[court.id] || null), borrowed: !!(next && next.courtId !== court.id) && !called, called, blocked };
   });
 }
 
@@ -12818,7 +12841,7 @@ function ResultadosTab({ categories, courts, submitScore, clearScore, closeGroup
             </div>
           </div>
         )}
-        {nextCalls.map(({ court, current, next, borrowed, called, blocked }) => (
+        {nextCalls.map(({ court, current, next, nextBlocked, borrowed, called, blocked }) => (
           <div key={court.id} className="rounded-lg p-2.5" style={{ background: "#F5F6F9" }}>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <p className="text-xs font-extrabold uppercase tracking-wide" style={{ color: COLORS.courtDark }}>{court.name}</p>
@@ -12918,6 +12941,12 @@ function ResultadosTab({ categories, courts, submitScore, clearScore, closeGroup
                 </div>
                 {borrowed && <p className="text-[10px]">Estaba en {courts.find((c) => c.id === next.courtId)?.name}</p>}
               </div>
+            ) : nextBlocked ? (
+              // v2.127.0 -- hay partidos pendientes pero TODOS esperan jugadores que siguen en
+              // cancha (round-robin): mostrar el próximo y a quién esperan, no "Sin partidos pendientes".
+              <p className="text-[11px] italic mt-1.5" style={{ color: "#8A5A16" }}>
+                Sigue: #{matchIndex.get(nextBlocked.match.id)} -- {teamLabelOf(nextBlocked.match, "A")} vs {teamLabelOf(nextBlocked.match, "B")} · esperando a que se liberen: {nextBlocked.who.join(", ") || "jugadores en cancha"}.
+              </p>
             ) : (
               <p className="text-[11px] text-gray-400 italic mt-1.5">Sin partidos pendientes.</p>
             )}
