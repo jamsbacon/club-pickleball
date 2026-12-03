@@ -110,6 +110,10 @@ follows the same rule: it must clone/schedule only the active tournament's slice
 mix other tournaments' matches into this one's calendar, and overwriting `categories` with just
 the scheduled slice would silently delete every other tournament's categories from state.
 
+### Duplas tab: delete a full team registration (v2.128.0)
+
+`removeTeamRegistration(catId, teamId)` — the "Eliminar" button in Duplas (TeamRegistration) removes the WHOLE team row (both players + their payment of THAT category) with a `ConfirmDeleteModal` that spells out, per player, whether they stay registered in other categories of the tournament (the club's exact question: other categories are separate rows and are never touched). Removal: frees the slot → promotes waitlist (same rule as `removePersonFromCategory`); if the draw is generated, the group slot stays `null` (refillable via "Asignar"), the team's matches are deleted, and any PENDING elimination-bracket match of the team becomes a walkover (rival advances via `propagateWinner`) before deletion so the bracket stays playable without a full reseed. Then `rebalancePersonPricing` re-tiers each player's remaining categories in the tournament (same rule as the Inscritos removal). Duplicate-id guard like v2.61.0.
+
 ### Reservas: history hidden by default (v2.125.0)
 
 The reservations screen (list + Mes/Semana/Día calendar) shows only today-onward bookings by default. Past bookings appear ONLY behind the "Ver historial de reservas (N)" text link in the "Todas las reservas"/"Mis reservas" list (`showHistory` state in `ReservasTab`); `AdminBookingsCalendar.byDay` filters `b.date >= todayIso` unconditionally. Club request: the calendar was drowning in historical rows.

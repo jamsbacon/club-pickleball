@@ -1619,7 +1619,7 @@ function checkMoveConflict(match, target, categories, occupiedKeys) {
 /* =========================================================================
    APP VERSION
    ========================================================================= */
-const APP_VERSION = "2.127.0";
+const APP_VERSION = "2.128.0";
 
 /* =========================================================================
    DESIGN TOKENS
@@ -3931,6 +3931,64 @@ export default function PickleballTournamentApp() {
     return {};
   };
 
+  // "Eliminar dupla" desde la pestaña Duplas (v2.128.0, a pedido del club): saca la dupla COMPLETA
+  // (los dos jugadores y su pago de ESA categoría). Solo toca esta categoría -- las inscripciones
+  // de esas mismas personas en otras categorías viven en filas propias de esas categorías y no se
+  // tocan. Si el draw ya está generado, su cupo de grupo queda vacío (rellenable con "Asignar") y
+  // sus partidos se borran; en el cuadro de eliminación el rival avanza directo (walkover) para que
+  // el cuadro siga coherente sin regenerarlo. Promueve lista de espera con el mismo criterio de
+  // removePersonFromCategory y rebalancea el precio de cada jugador en el torneo (misma regla que
+  // la quita de Inscritos: las categorías que le quedan se re-tieran a lo que de verdad paga).
+  const removeTeamRegistration = async (catId, teamId) => {
+    const targetCat = categories.find((c) => c.id === catId);
+    if (!targetCat) return { error: "Esta categoría ya no existe." };
+    const list = [...(targetCat.teams || []), ...(targetCat.waitlist || [])];
+    // Mismo blindaje de IDs duplicados que removePersonFromCategory (v2.61.0).
+    if (list.filter((t) => t.id === teamId).length > 1) {
+      return { error: `Hay más de un equipo con el mismo identificador en "${targetCat.name}" (dato corrupto de una colisión de IDs vieja) -- no se borró nada para no arriesgarse a borrar al equipo equivocado. Avísale al admin de la app para revisarlo a mano.` };
+    }
+    const team = list.find((t) => t.id === teamId);
+    if (!team) return { error: "Este cupo ya no existe -- puede que lo hayan borrado." };
+    const inWaitlist = (targetCat.waitlist || []).some((t) => t.id === teamId);
+    const personKeys = (team.players || []).map((p) => p.userId || (p.name || "").trim().toLowerCase());
+    const result = await updateCategory(catId, (c) => {
+      if (inWaitlist) {
+        c.waitlist = c.waitlist.filter((t) => t.id !== teamId);
+      } else {
+        c.teams = c.teams.filter((t) => t.id !== teamId);
+        // Cupo liberado → promover lista de espera (mismo criterio que removePersonFromCategory).
+        if (c.waitlist.length > 0) {
+          const [promoted, ...restWaitlist] = c.waitlist;
+          c.teams = [...c.teams, promoted];
+          c.waitlist = restWaitlist;
+        }
+      }
+      if (c.drawGenerated) {
+        // Su cupo de grupo queda VACÍO (null), igual que removeTeamFromGroup -- visible y
+        // rellenable con "Asignar" en vez de encoger el grupo a escondidas.
+        c.groups = (c.groups || []).map((g) => ({ ...g, teamIds: (g.teamIds || []).map((tid) => (tid === teamId ? null : tid)) }));
+        // Cuadro de eliminación pendiente: el rival avanza directo (walkover) y se propaga ANTES
+        // de borrar los partidos, para que las rondas siguientes reciban al rival correcto.
+        (c.matches || []).forEach((m) => {
+          if (isByeMatch(m) || m.winnerId) return;
+          if (!(m.teamAId === teamId || m.teamBId === teamId)) return;
+          if (!m.phase || m.phase === "group") return;
+          m.winnerId = m.teamAId === teamId ? m.teamBId : m.teamAId;
+        });
+        propagateWinner(c.matches || [], null);
+        c.matches = c.matches.filter((m) => isByeMatch(m) || !(m.teamAId === teamId || m.teamBId === teamId));
+      }
+      return c;
+    });
+    if (result?.error) return { error: result.error };
+    // Rebalanceo por jugador (mismo criterio que quitar a alguien desde Inscritos): sus filas en
+    // LAS DEMÁS categorías del torneo se re-tieran a la cantidad de categorías que le queda.
+    for (const key of personKeys) {
+      if (key) await rebalancePersonPricing(targetCat.tournamentId, key, catId);
+    }
+    return {};
+  };
+
   // "Cambiar de categoría" (v2.80.0, a pedido del club: alguien quedó anotado en la categoría
   // que no le corresponde -- nivel, género, lo que sea) -- solo para una inscripción SOLA
   // ("esperando pareja", team.players.length === 1). Una dupla ya formada primero hay que
@@ -5268,7 +5326,7 @@ export default function PickleballTournamentApp() {
                 categories={categories.filter((c) => c.tournamentId === tournament.id)}
                 activeCat={activeCat} setActiveCatId={setActiveCatId}
                 addCategory={addCategory} removeCategory={removeCategory} updateCategory={updateCategory}
-                addTeam={addTeam} removePersonFromCategory={removePersonFromCategory} moveSoloRegistration={moveSoloRegistration} mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} setTeamPaymentStatus={setTeamPaymentStatus} setPlayerPaymentStatus={setPlayerPaymentStatus} recordPartialPayment={recordPartialPayment}
+                addTeam={addTeam} removePersonFromCategory={removePersonFromCategory} moveSoloRegistration={moveSoloRegistration} mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} setTeamPaymentStatus={setTeamPaymentStatus} setPlayerPaymentStatus={setPlayerPaymentStatus} recordPartialPayment={recordPartialPayment} removeTeamRegistration={removeTeamRegistration}
                 generateDraw={generateDraw} closeGroupsAndSeedBracket={closeGroupsAndSeedBracket} advanceGroupQualifiers={advanceGroupQualifiers} removeTeamFromGroup={removeTeamFromGroup} assignTeamToGroupSlot={assignTeamToGroupSlot}
                 suggestedRanking={suggestedRanking} upsertPlayerRanking={upsertPlayerRanking} entryRankCheck={entryRankCheck}
                 setCategoryFormat={setCategoryFormat} courts={courts}
@@ -8734,7 +8792,7 @@ function TorneosSection(props) {
 
   const {
     tournament, setTournament, uploadTournamentImage, dates, categories, activeCat, setActiveCatId,
-    addCategory, removeCategory, updateCategory, addTeam, removePersonFromCategory, moveSoloRegistration, mergeIntoTeam, splitTeam, replaceTeamPlayers, setTeamPaymentStatus, setPlayerPaymentStatus, recordPartialPayment,
+    addCategory, removeCategory, updateCategory, addTeam, removePersonFromCategory, moveSoloRegistration, mergeIntoTeam, splitTeam, replaceTeamPlayers, setTeamPaymentStatus, setPlayerPaymentStatus, recordPartialPayment, removeTeamRegistration,
     generateDraw, closeGroupsAndSeedBracket, advanceGroupQualifiers, removeTeamFromGroup, assignTeamToGroupSlot, suggestedRanking, upsertPlayerRanking,
     setCategoryFormat, courts, matchDuration, breakM, runScheduler, reflowSchedule, scheduleInfo,
     setMatchDuration, setBreakM, occupiedKeys, moveMatch, unlockMatch, clearDaySchedule, reorderColumn, markMatchOnCourt, updateMatchCallFlags, updateMatchCallFlagsBatch, renumberDay,
@@ -8824,7 +8882,8 @@ function TorneosSection(props) {
         <DuplasTab categories={categories} activeCat={activeCat} setActiveCatId={setActiveCatId}
           addTeam={addTeam} suggestedRanking={suggestedRanking} upsertPlayerRanking={upsertPlayerRanking}
           setTeamPaymentStatus={setTeamPaymentStatus} setPlayerPaymentStatus={setPlayerPaymentStatus}
-          mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} users={users} />
+          mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} users={users}
+          removeTeamRegistration={removeTeamRegistration} />
       )}
 
       {subTab === "formatos" && role === "admin" && (
@@ -9643,16 +9702,17 @@ function ManageCategoriesModal({ entry, categories, removePersonFromCategory, mo
 
 // Arma equipos y revisa quién está inscrito -- de solo lectura desde v2.50.0 (ya no borra, ver
 // comentario en TORNEO_SUB_ITEMS): el borrado vive únicamente en Inscritos.
-function DuplasTab({ categories, activeCat, setActiveCatId, addTeam, suggestedRanking, upsertPlayerRanking, setTeamPaymentStatus, setPlayerPaymentStatus, mergeIntoTeam, splitTeam, replaceTeamPlayers, users }) {
+function DuplasTab({ categories, activeCat, setActiveCatId, addTeam, suggestedRanking, upsertPlayerRanking, setTeamPaymentStatus, setPlayerPaymentStatus, mergeIntoTeam, splitTeam, replaceTeamPlayers, users, removeTeamRegistration }) {
   return (
     <div className="grid md:grid-cols-[260px_1fr] gap-5 mt-2">
       <CategoryPicker categories={categories} activeCat={activeCat} setActiveCatId={setActiveCatId}
         emptyHint="Crea una categoría primero en la pestaña Categorías." />
       <div>
         {activeCat ? (
-          <TeamRegistration cat={activeCat} addTeam={addTeam}
+          <TeamRegistration cat={activeCat} addTeam={addTeam} tournamentCategories={categories}
             suggestedRanking={suggestedRanking} upsertPlayerRanking={upsertPlayerRanking} setTeamPaymentStatus={setTeamPaymentStatus}
-            setPlayerPaymentStatus={setPlayerPaymentStatus} mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} users={users} />
+            setPlayerPaymentStatus={setPlayerPaymentStatus} mergeIntoTeam={mergeIntoTeam} splitTeam={splitTeam} replaceTeamPlayers={replaceTeamPlayers} users={users}
+            removeTeamRegistration={removeTeamRegistration} />
         ) : (
           <Card><p className="text-sm text-gray-400">Selecciona una categoría para ver o agregar sus duplas.</p></Card>
         )}
@@ -9980,7 +10040,7 @@ function PlayerField({ label, name, setName }) {
 // borra a nadie (v2.50.0) -- ni equipo ni lista de espera; el borrado se centralizó en
 // Inscritos (InscritosTab), por PERSONA y de una vez en todas sus categorías, no por equipo
 // suelto acá. Ver el comentario en TORNEO_SUB_ITEMS para el porqué.
-function TeamRegistration({ cat, addTeam, suggestedRanking, mergeIntoTeam, splitTeam, replaceTeamPlayers, users }) {
+function TeamRegistration({ cat, addTeam, suggestedRanking, mergeIntoTeam, splitTeam, replaceTeamPlayers, users, removeTeamRegistration, tournamentCategories = [] }) {
   const isDoubles = cat.modality !== "individual";
   const [p1, setP1] = useState("");
   const [p2, setP2] = useState("");
@@ -10051,6 +10111,45 @@ function TeamRegistration({ cat, addTeam, suggestedRanking, mergeIntoTeam, split
     setSplitting(false);
     if (result?.error) { setSplitError(result.error); return; }
     setSplitTarget(null);
+  };
+
+  // "Eliminar dupla" (v2.128.0, a pedido del club): saca la dupla completa de esta categoría y
+  // su pago de aquí; sus inscripciones en OTRAS categorías no se tocan (la base guarda una fila
+  // de equipo por categoría). La confirmación le dice al admin, por jugador, si sigue inscrito
+  // en otras categorías de este torneo -- exactamente la pregunta que hizo el club.
+  const [removeTarget, setRemoveTarget] = useState(null); // { catId, teamId, name }
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState("");
+  const otherCategoriesOf = (p) => {
+    const key = p.userId || (p.name || "").trim().toLowerCase();
+    if (!key) return [];
+    return tournamentCategories.filter((c2) => c2.id !== cat.id
+      && [...(c2.teams || []), ...(c2.waitlist || [])].some((t2) => (t2.players || []).some((p2) => (p2.userId || (p2.name || "").trim().toLowerCase()) === key)));
+  };
+  const removeMessage = removeTarget ? (() => {
+    const team = [...(cat.teams || []), ...(cat.waitlist || [])].find((t) => t.id === removeTarget.teamId);
+    if (!team) return "Este cupo ya no existe.";
+    const lines = ["Sale de esta categoría: su inscripción y su pago AQUÍ desaparecen. Si hay lista de espera, sube el primero."];
+    if (cat.drawGenerated) {
+      const bracketPending = (cat.matches || []).some((m) => !isByeMatch(m) && !m.winnerId && (m.teamAId === team.id || m.teamBId === team.id) && m.phase && m.phase !== "group");
+      lines.push(`El draw ya está generado: su cupo de grupo queda vacío (lo rellenas con "Asignar") y sus partidos del calendario se borran${bracketPending ? " -- en el cuadro, el rival avanza directo (walkover)" : ""}.`);
+    }
+    const both = (team.players || []).map((p) => {
+      const others = otherCategoriesOf(p);
+      return others.length === 0 ? `${p.name} NO está inscrito/a en ninguna otra categoría de este torneo` : `${p.name} sigue inscrito/a en ${others.length} categoría${others.length === 1 ? "" : "s"} más (${others.map((o) => o.name).join(", ")})`;
+    });
+    lines.push(both.join(" · ") + ".");
+    const verified = (team.players || []).some((p, idx) => (idx === 1 && p.paymentStatus !== undefined ? p.paymentStatus : team.paymentStatus) === "confirmada");
+    if (verified) lines.push("⚠ Tiene pago YA VERIFICADO: al eliminar la dupla se pierde el registro de ese pago en esta categoría.");
+    return lines.join(" ");
+  })() : "";
+  const confirmRemove = async () => {
+    if (!removeTarget || removing) return;
+    setRemoving(true); setRemoveError("");
+    const result = await removeTeamRegistration(removeTarget.catId, removeTarget.teamId);
+    setRemoving(false);
+    if (result?.error) { setRemoveError(result.error); return; }
+    setRemoveTarget(null);
   };
 
   return (
@@ -10163,6 +10262,13 @@ function TeamRegistration({ cat, addTeam, suggestedRanking, mergeIntoTeam, split
                     <Pencil size={10} /> Editar
                   </button>
                 )}
+                {removeTeamRegistration && (
+                  <button onClick={() => { setRemoveError(""); setRemoveTarget({ catId: cat.id, teamId: t.id, name: t.name }); }}
+                    title="Eliminar esta dupla de la categoría (sus inscripciones en otras categorías no se tocan)"
+                    className="text-[11px] font-semibold rounded-full px-2 py-0.5 flex items-center gap-1" style={{ background: "#FBEAE3", color: COLORS.clay, border: "none" }}>
+                    <Trash2 size={10} /> Eliminar
+                  </button>
+                )}
                 <span className="mono text-xs px-2 py-0.5 rounded-full" style={{ background: "#DCEBD5", color: COLORS.courtDark }}>Σ {teamRankSum(t)}</span>
               </div>
             </div>
@@ -10208,6 +10314,14 @@ function TeamRegistration({ cat, addTeam, suggestedRanking, mergeIntoTeam, split
           message={splitError || `Vuelven a quedar como dos inscripciones sueltas, cada uno "esperando pareja" -- ninguno pierde su pago.`}
           options={[{ label: splitting ? "Separando…" : "Desemparejar", variant: "danger", onClick: confirmSplit }]}
           onCancel={() => { setSplitTarget(null); setSplitError(""); }} />
+      )}
+
+      {removeTarget && (
+        <ConfirmDeleteModal
+          title={`¿Eliminar la dupla ${removeTarget.name} de "${cat.name}"?`}
+          message={removeError || removeMessage}
+          options={[{ label: removing ? "Eliminando…" : "Eliminar", variant: "danger", onClick: confirmRemove }]}
+          onCancel={() => { setRemoveTarget(null); setRemoveError(""); }} />
       )}
     </Card>
   );
